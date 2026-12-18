@@ -176,7 +176,7 @@ Validate: `replay-anything validate <file>`.
 4. Test one bad input and confirm the error lists the expected inputs.
 5. Run once more with awkward text values: quotes, `<b>&`, non-ASCII and a newline, for example
    `-i text="it's \"q\" <b>& 你好"`. Confirm the result shows the text unchanged.
-5. Post test data only where the user agreed (their own test channel, self-chat, a draft). Ask
+6. Post test data only where the user agreed (their own test channel, self-chat, a draft). Ask
    before anything visible to other people.
 
 ## 7. Hand over

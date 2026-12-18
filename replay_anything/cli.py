@@ -14,7 +14,15 @@ from .paths import home, recipes_dir
 
 
 def _inputs(pairs: list[str], json_text: str | None) -> dict:
-    data = json.loads(json_text) if json_text else {}
+    if json_text:
+        try:
+            data = json.loads(json_text)
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"--json is not valid JSON: {e}") from None
+        if not isinstance(data, dict):
+            raise SystemExit("--json must be a JSON object")
+    else:
+        data = {}
     for pair in pairs:
         key, sep, value = pair.partition("=")
         if not sep:

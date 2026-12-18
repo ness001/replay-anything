@@ -18,8 +18,13 @@ week.
   saved session at run time.
 - **Agents run only saved recipes.** Through the MCP server, an agent can run recipes from the recipes
   folder by name, not arbitrary recipe files.
-- **A saved session only goes to its own site.** In a recipe that uses a saved session, a request or
-  websocket to any other host is refused, so cookies never leave the site they belong to.
+- **A saved session only goes to its own site.** In a recipe that uses a saved session, a request,
+  websocket, or browser `goto` to any other origin (different scheme, host, or port) is refused, so
+  cookies never leave the site they belong to. Recipes whose web app spans a second host (such as
+  `teams.microsoft.com` and `teams.cloud.microsoft`) must declare it explicitly in `allowed_hosts`.
+- **File reads come only from declared `file` inputs.** Multipart uploads, browser `upload`, and
+  browser `paste_html` (`file:`) refuse any local path that was not supplied through a declared
+  `type: file` input.
 - **Recordings are redacted.** `record` writes a summary in which the values of fields named like
   secrets (tokens, codes, passwords and similar, in query strings, forms and JSON) are replaced by
   `<redacted>`; the raw HAR stays in the per-user folder. A secret in a URL path or free text is not

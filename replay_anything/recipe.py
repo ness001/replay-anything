@@ -36,6 +36,7 @@ class Recipe:
     transport: str = "http"  # "browser": request steps run as fetch() inside a real browser page
     headed: bool = False  # browser opens a visible window instead of headless
     pacing: str = "none"  # "human": random 0.5-2 s wait between steps and browser actions
+    allowed_hosts: tuple[str, ...] = ()  # extra hosts allowed for browser goto when auth: session
     raw: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -81,6 +82,21 @@ def parse(data: Any, path: Path | None = None) -> Recipe:
         _fail(where, "'headed' must be true or false")
     if data.get("pacing", "none") not in ("none", "human"):
         _fail(where, f"pacing must be 'none' or 'human', got '{data['pacing']}'")
+    allowed_hosts_raw = data.get("allowed_hosts")
+    allowed_hosts: list[str] = []
+    if allowed_hosts_raw is not None:
+        if not isinstance(allowed_hosts_raw, list) or not all(
+            isinstance(h, str) and h.strip() for h in allowed_hosts_raw
+        ):
+            _fail(where, "'allowed_hosts' must be a list of non-empty hostnames")
+        for h in allowed_hosts_raw:
+            h_clean = h.strip().lower()
+            if "://" in h_clean or "/" in h_clean or "@" in h_clean or "\\" in h_clean or " " in h_clean:
+                _fail(where, f"allowed_hosts entry must be a bare host[:port], got '{h}'")
+            p_host = urlparse(f"https://{h_clean}")
+            if not p_host.hostname or p_host.username or p_host.path:
+                _fail(where, f"allowed_hosts entry must be a bare host[:port], got '{h}'")
+            allowed_hosts.append(f"{p_host.hostname}:{p_host.port}" if p_host.port else p_host.hostname)
 
     inputs: dict[str, dict] = {}
     for name, spec in (data.get("inputs") or {}).items():
@@ -151,6 +167,7 @@ def parse(data: Any, path: Path | None = None) -> Recipe:
         transport=data.get("transport", "http"),
         headed=data.get("headed", False),
         pacing=data.get("pacing", "none"),
+        allowed_hosts=tuple(allowed_hosts),
         raw=data,
     )
 
@@ -304,8 +321,8 @@ def find(ref: str, allow_path: bool = False) -> Recipe:
     raise RecipeNotFound(f"no recipe '{ref}'", close or [r.id for r in recipes])
 
 
-def search(site: str | None = None, query: str | None = None) -> list[Recipe]:
-    recipes, _ = catalog()
+def search(site: str | None = None, query: str | None = None, recipes_list: list[Recipe] | None = None) -> list[Recipe]:
+    recipes = list(recipes_list) if recipes_list is not None else catalog()[0]
     if site:
         s = site.lower()
         recipes = [r for r in recipes if s in r.site.lower()]

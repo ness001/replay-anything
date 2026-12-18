@@ -9,29 +9,114 @@ The venv lives in <checkout>/.venv. Set PIP_INDEX_URL if your network needs a pa
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / ".venv"
 PY = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+STAMP = VENV / ".installed-stamp"
+LOCK = ROOT / ".venv.lock"
+_LOCK_TIMEOUT_S = 120.0
+_LOCK_STALE_S = 300.0
 
 
-def ensure_venv() -> None:
-    if (
+def _stamp_value() -> str:
+    st = (ROOT / "pyproject.toml").stat()
+    return f"{st.st_mtime_ns}:{st.st_size}:{sys.version_info[:2]}"
+
+
+def _venv_ready() -> bool:
+    if not PY.exists() or not STAMP.is_file():
+        return False
+    try:
+        return STAMP.read_text(encoding="utf-8").strip() == _stamp_value()
+    except OSError:
+        return False
+
+
+def _write_stamp() -> None:
+    try:
+        STAMP.write_text(_stamp_value(), encoding="utf-8")
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _venv_lock():
+    """Cross-platform exclusive lock around venv creation/install using atomic O_CREAT | O_EXCL."""
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    fd = None
+    while True:
+        try:
+            fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            try:
+                if time.time() - LOCK.stat().st_mtime > _LOCK_STALE_S:
+                    LOCK.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for venv lock {LOCK}") from None
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            LOCK.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _venv_imports_ok() -> bool:
+    return (
         PY.exists()
         and subprocess.run(
             [str(PY), "-c", "import replay_anything, mcp"], cwd=str(VENV), capture_output=True
         ).returncode
         == 0
-    ):
+    )
+
+
+def ensure_venv() -> None:
+    if _venv_ready():
         return
-    print("replay-anything: first run, installing dependencies...", file=sys.stderr, flush=True)
-    if not PY.exists():
-        subprocess.check_call([sys.executable, "-m", "venv", str(VENV)], stdout=sys.stderr)
-    subprocess.check_call([str(PY), "-m", "pip", "install", "-q", "-e", str(ROOT)], stdout=sys.stderr)
+    with _venv_lock():
+        if _venv_ready():
+            return
+        if not STAMP.is_file() and _venv_imports_ok():
+            _write_stamp()
+            return
+        print("replay-anything: first run, installing dependencies...", file=sys.stderr, flush=True)
+        if not PY.exists():
+            subprocess.check_call([sys.executable, "-m", "venv", str(VENV)], stdout=sys.stderr)
+        subprocess.check_call([str(PY), "-m", "pip", "install", "-q", "-e", str(ROOT)], stdout=sys.stderr)
+        _write_stamp()
+
+
+def _data_home() -> str:
+    env = os.environ.get("REPLAY_ANYTHING_HOME")
+    if env:
+        return env
+    if os.name == "nt":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "replay-anything")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "replay-anything")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "replay-anything")
 
 
 def _auto_pending(stdin: str) -> bool:
@@ -43,11 +128,7 @@ def _auto_pending(stdin: str) -> bool:
         sid = str(json.loads(stdin).get("session_id") or "default")
     except ValueError:
         return False
-    base = os.environ.get("REPLAY_ANYTHING_HOME") or (
-        os.path.join(os.environ.get("LOCALAPPDATA", ""), "replay-anything")
-        if os.name == "nt"
-        else os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "replay-anything")
-    )
+    base = _data_home()
     d = Path(base) / "auto" / re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:80]
     return any(d.glob("*.seen")) if d.is_dir() else False
 

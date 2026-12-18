@@ -23,6 +23,12 @@ ruff format --check .
 pytest -q
 ```
 
+To run the Claude Code mod tests (`hooks/recording.test.ts`), install the Claude Code CLI and run:
+
+```bash
+claude plugin test .
+```
+
 The tests start a small local chat site (`tests/chat_site.py`) on port 18765, so nothing real is ever
 posted. Tests marked `browser` drive a real Chromium; skip them with `pytest -m "not browser"`.
 CI runs the tests on Linux, macOS and Windows, and the lint checks on Linux.

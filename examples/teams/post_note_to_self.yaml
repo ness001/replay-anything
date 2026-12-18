@@ -3,6 +3,7 @@ description: Post a text message to your own Microsoft Teams "Note to self" chat
 notes: Browser steps only; Teams signs its API calls with tokens kept in the browser, so request replay does not work. Needs a persistent-profile login (replay-anything login https://teams.microsoft.com).
 site: https://teams.microsoft.com
 auth: session
+allowed_hosts: [teams.cloud.microsoft]
 inputs:
   text: {type: string}
 steps:

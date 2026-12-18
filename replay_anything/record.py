@@ -55,14 +55,22 @@ def record(site: str, out: str | Path, timeout_s: int = 1800) -> dict:
             record_har_path=str(har),
             record_har_content="embed",
         )
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(site)
-        print("Do the operation once in the browser window, then close the tab.", flush=True)
-        deadline = time.time() + timeout_s
-        while ctx.pages and time.time() < deadline:
-            time.sleep(1)
-        ctx.close()  # writes the HAR
-        browser.close()
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(site)
+            print("Do the operation once in the browser window, then close the tab.", flush=True)
+            deadline = time.time() + timeout_s
+            while ctx.pages and time.time() < deadline:
+                time.sleep(1)
+        finally:
+            try:
+                ctx.close()  # writes the HAR
+            except Exception:
+                pass
+            try:
+                browser.close()
+            except Exception:
+                pass
     summary = analyze(har, site)
     (out / "requests.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     return {

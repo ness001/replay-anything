@@ -10,6 +10,46 @@ def test_examples_are_valid():
     for f in EXAMPLES.glob("*.yaml"):
         r = recipes.load_file(f)
         assert r.host == "127.0.0.1:18765"
+    teams = recipes.load_file(EXAMPLES.parent / "teams" / "post_note_to_self.yaml")
+    assert teams.allowed_hosts == ("teams.cloud.microsoft",)
+
+
+def test_allowed_hosts_validation():
+    base = {"name": "x", "description": "d", "site": "https://a.example", "steps": [{"id": "s", "request": "GET /"}]}
+    r = recipes.parse({**base, "allowed_hosts": ["B.Example", "c.example:8443"]})
+    assert r.allowed_hosts == ("b.example", "c.example:8443")
+    for bad in ("b.example", [""], ["https://b.example"], ["b.example/path"], ["u@b.example"]):
+        with pytest.raises(RecipeInvalid, match="allowed_hosts"):
+            recipes.parse({**base, "allowed_hosts": bad})
+
+
+def test_cli_json_validation():
+    from replay_anything.cli import _inputs
+
+    assert _inputs(["b=2"], '{"a": 1}') == {"a": 1, "b": "2"}
+    with pytest.raises(SystemExit, match="not valid JSON"):
+        _inputs([], "{bad")
+    with pytest.raises(SystemExit, match="JSON object"):
+        _inputs([], "[1, 2]")
+    with pytest.raises(SystemExit, match="JSON object"):
+        _inputs([], '"hello"')
+
+
+def test_list_recipes_loads_catalog_once(home, monkeypatch):
+    from replay_anything import api
+
+    calls = 0
+    real = recipes.catalog
+
+    def counting():
+        nonlocal calls
+        calls += 1
+        return real()
+
+    monkeypatch.setattr(recipes, "catalog", counting)
+    res = api.list_recipes()
+    assert len(res["recipes"]) == 2
+    assert calls == 1
 
 
 def test_design_example_parses():

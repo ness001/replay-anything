@@ -177,7 +177,7 @@ def _run_steps(recipe: Recipe, inputs: dict, state: dict | None, timeout: float,
             timeout=timeout,
             event_hooks={"request": [_stay_on_site(recipe)]},
         ) as client,
-        _Page(recipe, state) as page,
+        _Page(recipe, state, file_inputs=file_inputs) as page,
     ):
         send = partial(page.fetch, timeout=timeout) if recipe.transport == "browser" else client.request
         for step in recipe.steps:
@@ -277,28 +277,66 @@ def _request(step: dict, scope: dict, send, recipe: Recipe, file_inputs: set[str
     return _extract(sid, step.get("extract"), _body(resp), resp.text, resp.headers, resp.status_code)
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str | httpx.URL) -> tuple[str, str, int | None]:
+    """Normalized (scheme, host, port) for same-origin checks; maps ws/wss -> http/https."""
+    u = url if isinstance(url, httpx.URL) else httpx.URL(url)
+    scheme = u.scheme.lower()
+    if scheme == "ws":
+        scheme = "http"
+    elif scheme == "wss":
+        scheme = "https"
+    host = (u.host or "").lower()
+    port = u.port or _DEFAULT_PORTS.get(scheme)
+    return (scheme, host, port)
+
+
 def _on_site(url: str, recipe: Recipe, sid: str) -> str:
-    """Saved-session steps may only talk to the recipe's own host, so cookies never leave it."""
-    if "://" in url:
-        host = httpx.URL(url).host
-        if recipe.auth == "session" and host != httpx.URL(recipe.site).host:
-            raise StepFailed(sid, f"URL host '{host}' is not the recipe site; refusing to send the session there")
+    """Saved-session steps may only talk to the recipe's own origin, so cookies never leave it."""
+    if "://" in url and recipe.auth == "session":
+        if _origin(url) != _origin(recipe.site):
+            u = httpx.URL(url)
+            target = f"{u.scheme}://{u.netloc.decode('ascii', 'replace')}"
+            raise StepFailed(sid, f"URL origin '{target}' is not the recipe site; refusing to send the session there")
     return url
 
 
+def _check_browser_url(url: str, recipe: Recipe) -> None:
+    """Browser goto check for auth: session: allow the recipe's own origin or declared allowed_hosts."""
+    if recipe.auth != "session":
+        return
+    site_origin = _origin(recipe.site)
+    got_origin = _origin(url)
+    if got_origin == site_origin:
+        return
+    if got_origin[0] == site_origin[0] and recipe.allowed_hosts:
+        u = httpx.URL(url)
+        host = (u.host or "").lower()
+        host_port = f"{host}:{u.port}" if u.port else host
+        if host_port in recipe.allowed_hosts or (u.port is None and host in recipe.allowed_hosts):
+            return
+    u = httpx.URL(url)
+    target = f"{u.scheme}://{u.netloc.decode('ascii', 'replace')}" if u.scheme else url
+    raise ValueError(
+        f"URL origin '{target}' is not the recipe site (or allowed_hosts); refusing to navigate there with a session"
+    )
+
+
 class OffSiteRedirect(httpx.HTTPError):
-    """A same-site request was redirected to another host; it is stopped before anything is sent there."""
+    """A same-site request was redirected to another origin; it is stopped before anything is sent there."""
 
 
 def _stay_on_site(recipe: Recipe):
     """httpx calls this before every request it sends, including each redirect hop."""
-    site_host = httpx.URL(recipe.site).host
+    site_origin = _origin(recipe.site)
 
     def check(request: httpx.Request) -> None:
-        if recipe.auth == "session" and request.url.host != site_host:
+        if recipe.auth == "session" and _origin(request.url) != site_origin:
+            target = f"{request.url.scheme}://{request.url.netloc.decode('ascii', 'replace')}"
             raise OffSiteRedirect(
-                f"redirected to host '{request.url.host}', which is not the recipe site; "
-                "refusing to send the session there"
+                f"redirected to '{target}', which is not the recipe site; refusing to send the session there"
             )
 
     return check
@@ -310,7 +348,7 @@ def _looks_logged_out(resp: httpx.Response, recipe: Recipe, step: dict) -> bool:
     if resp.status_code in (401, 403) and resp.status_code not in expected:
         return True
     if resp.history:  # redirected: off-site or to a login page means the session is gone
-        return resp.url.host != httpx.URL(recipe.site).host or bool(LOGIN_HINT.search(resp.url.path))
+        return _origin(resp.url) != _origin(recipe.site) or bool(LOGIN_HINT.search(resp.url.path))
     return False
 
 
@@ -356,6 +394,32 @@ def _extract(sid: str, spec: dict | None, body: Any, text: str, headers=None, st
     return out
 
 
+def _cookie_path_matches(req_path: str, cookie_path: str | None) -> bool:
+    """RFC 6265 section 5.1.4 path-match."""
+    cp = cookie_path or "/"
+    rp = req_path or "/"
+    if rp == cp:
+        return True
+    if rp.startswith(cp):
+        return cp.endswith("/") or rp[len(cp)] == "/"
+    return False
+
+
+def _ws_cookie_header(jar, ws_url: str) -> str:
+    """Filter cookies for a WebSocket URL by domain (safe for IPs), secure flag, and path."""
+    u = httpx.URL(ws_url)
+    host = (u.host or "").lower()
+    is_secure = u.scheme.lower() == "wss"
+    req_path = u.path or "/"
+    return "; ".join(
+        f"{c.name}={c.value}"
+        for c in jar
+        if sessions.domain_matches(host, c.domain or "")
+        and (not c.secure or is_secure)
+        and _cookie_path_matches(req_path, c.path)
+    )
+
+
 def _websocket(step: dict, scope: dict, client: httpx.Client, recipe: Recipe, timeout: float) -> dict:
     """Open a WebSocket with the session cookies, send messages, wait for a matching reply.
 
@@ -367,13 +431,8 @@ def _websocket(step: dict, scope: dict, client: httpx.Client, recipe: Recipe, ti
     url = render_url(str(step["websocket"]).strip(), scope)
     if "://" not in url:
         url = re.sub(r"^http", "ws", recipe.site) + url
-    _on_site(re.sub(r"^ws", "http", url), recipe, sid)
-    site_host = httpx.URL(recipe.site).host
-    cookie = "; ".join(
-        f"{c.name}={c.value}"
-        for c in client.cookies.jar
-        if site_host == c.domain.lstrip(".") or site_host.endswith("." + c.domain.lstrip("."))
-    )
+    _on_site(url, recipe, sid)
+    cookie = _ws_cookie_header(client.cookies.jar, url)
     headers = {k: str(v) for k, v in render(step.get("headers") or {}, scope).items()}
     if cookie:
         headers["Cookie"] = cookie
@@ -454,8 +513,8 @@ class _Page:
     `transport: browser` request steps run as fetch() inside it, so they carry the real browser's
     cookies, TLS and whatever tokens the site's own scripts set. Nothing is faked or hidden."""
 
-    def __init__(self, recipe: Recipe, state: dict | None):
-        self.recipe, self.state = recipe, state
+    def __init__(self, recipe: Recipe, state: dict | None, file_inputs: set[str] | None = None):
+        self.recipe, self.state, self.file_inputs = recipe, state, file_inputs
         self.pw = self.browser = self.page = None
 
     @property
@@ -519,6 +578,8 @@ class _Page:
                 on_navigate=lambda: self._on_login_page(page),
                 dry_run=dry_run,
                 pause=lambda: _pause(self.recipe),
+                check_url=lambda url: _check_browser_url(url, self.recipe),
+                file_inputs=self.file_inputs,
             )
         except DryRunStop:
             raise
@@ -631,13 +692,14 @@ class _Page:
         scripts (and any bot checks) run and requests are same-origin. The browser sets cookies and
         refuses headers it controls (Cookie, User-Agent, Origin), so a recipe can't override them."""
         page = self._open()
-        site = httpx.URL(self.recipe.site)
-        if httpx.URL(page.url).host != site.host:  # also catches a page script that navigated away
+        site_origin = _origin(self.recipe.site)
+        if _origin(page.url) != site_origin:  # also catches a page script that navigated away
             page.goto(self.recipe.site, timeout=timeout * 1000)
             self._check_login()
-            landed = httpx.URL(page.url).host
-            if landed != site.host:
-                raise OffSiteRedirect(f"the site page ended on host '{landed}', not the recipe site")
+            if _origin(page.url) != site_origin:
+                u = httpx.URL(page.url)
+                landed = f"{u.scheme}://{u.netloc.decode('ascii', 'replace')}"
+                raise OffSiteRedirect(f"the site page ended on '{landed}', not the recipe site")
         full = httpx.URL(url if "://" in url else self.recipe.site + url)
         if kw.get("params"):
             full = full.copy_merge_params(kw["params"])
@@ -678,7 +740,8 @@ def _run_fallback(
 ) -> Result:
     fb = recipe.fallback or {}
     scope: dict[str, Any] = {"inputs": inputs}
-    with _Page(recipe, state) as page:
+    file_inputs = {v for k, v in inputs.items() if recipe.inputs[k]["type"] == "file" and v}
+    with _Page(recipe, state, file_inputs=file_inputs) as page:
         scope["browser"] = page.actions(fb["browser"], scope, dry_run)
     output = render(fb["output"], scope) if "output" in fb else scope["browser"]
     return Result(output=output, via="browser", steps=["fallback"], fallback_reason=reason)

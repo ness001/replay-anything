@@ -43,20 +43,23 @@ def _check_state(data: Any, where: str) -> dict:
     return data
 
 
+def domain_matches(host: str, domain: str) -> bool:
+    """RFC-style cookie domain match: exact host, or parent domain (never for IPs or bare TLDs)."""
+    h = host.lower()
+    is_ip = h.replace(".", "").isdigit() or ":" in h
+    d = domain.lstrip(".").lower()
+    return h == d or (not is_ip and "." in d and h.endswith("." + d))
+
+
 def _for_site(state: dict, site: str) -> dict:
     """Keep only cookies and origins for this site's host, so other sites' logins are never used."""
     host = host_of(site).split(":")[0]
 
-    is_ip = host.replace(".", "").isdigit() or ":" in host
-
-    def match(domain: str) -> bool:
-        d = domain.lstrip(".").lower()
-        # no parent-domain match for IPs, nor for bare suffixes like "com"
-        return host == d or (not is_ip and "." in d and host.endswith("." + d))
-
     return {
-        "cookies": [c for c in state.get("cookies", []) if match(c.get("domain") or host)],
-        "origins": [o for o in state.get("origins", []) if match(urlparse(o.get("origin", "")).hostname or "")],
+        "cookies": [c for c in state.get("cookies", []) if domain_matches(host, c.get("domain") or host)],
+        "origins": [
+            o for o in state.get("origins", []) if domain_matches(host, urlparse(o.get("origin", "")).hostname or "")
+        ],
     }
 
 
@@ -189,31 +192,37 @@ def login(site: str, check_url: str | None = None, timeout_s: int = 600) -> Path
     target = session_file(site)
     with sync_playwright() as pw:
         browser, ctx = launch(pw, headless=False, profile=str(profile_dir(site)))
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(site)
-        print(f"Sign in to {site} in the browser window. Close the tab when you are done.", flush=True)
-        deadline = time.time() + timeout_s
         state, confirmed = None, False
-        while time.time() < deadline:
-            try:
-                state = ctx.storage_state()  # keep the latest state in case the whole browser is closed
-            except Exception:
-                break
-            if not ctx.pages:
-                break
-            if check_url:
-                try:
-                    if ctx.request.get(site + check_url, fail_on_status_code=False).status == 200:
-                        confirmed = True
-                        state = ctx.storage_state()
-                        break
-                except Exception:
-                    pass
-            time.sleep(2)
         try:
-            browser.close()
-        except Exception:
-            pass
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.goto(site)
+            print(f"Sign in to {site} in the browser window. Close the tab when you are done.", flush=True)
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                try:
+                    state = ctx.storage_state()  # keep the latest state in case the whole browser is closed
+                except Exception:
+                    break
+                if not ctx.pages:
+                    break
+                if check_url:
+                    try:
+                        if ctx.request.get(site + check_url, fail_on_status_code=False).status == 200:
+                            confirmed = True
+                            state = ctx.storage_state()
+                            break
+                    except Exception:
+                        pass
+                time.sleep(2)
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+            try:
+                browser.close()
+            except Exception:
+                pass
     if state is None:
         raise RuntimeError("no session captured; the previous session (if any) was kept")
     if check_url and not confirmed:
@@ -221,8 +230,9 @@ def login(site: str, check_url: str | None = None, timeout_s: int = 600) -> Path
             f"{check_url} never returned 200, so sign-in was not confirmed; the previous session (if any) was kept"
         )
     tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state), encoding="utf-8")
-    os.chmod(tmp, 0o600)
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f)
     os.replace(tmp, target)
     unlink(site)  # a fresh login replaces any linked login from another tool
     return target

@@ -251,6 +251,8 @@ def run_actions(
     on_navigate=None,
     dry_run: bool = False,
     pause=None,
+    check_url=None,
+    file_inputs: set[str] | None = None,
 ) -> dict:
     """Run browser actions. `render` resolves placeholders. Returns values from `extract` actions.
 
@@ -259,6 +261,8 @@ def run_actions(
     `wait_response` reads a response the page loads itself (read-only).
     `on_navigate()` is checked after each goto; returning True stops with LoggedOut.
     `pause()`, if given, runs between actions (recipe `pacing`).
+    `check_url(url)`, if given, validates each goto URL before navigating.
+    `file_inputs`, if given, restricts `paste_html` (`file:`) and `upload` (`file:`) to declared file inputs.
     Any other failure is raised as ActionFailed naming the action, with a screenshot saved."""
     out: dict[str, Any] = {}
     acted = False
@@ -273,7 +277,7 @@ def run_actions(
         if dry_run and changes_site(verb, action, arg):
             raise DryRunStop(f"action {index} ({verb} {_target(arg)})")
         try:
-            _one(page, verb, arg, base_url, default_timeout, on_navigate, out)
+            _one(page, verb, arg, base_url, default_timeout, on_navigate, out, check_url, file_inputs)
         except (LoggedOut, DryRunStop):
             raise
         except Exception as e:
@@ -281,11 +285,30 @@ def run_actions(
     return out
 
 
-def _one(page, verb: str, arg: Any, base_url: str, default_timeout: int, on_navigate, out: dict) -> None:
+def _check_file(path: Any, verb: str, file_inputs: set[str] | None) -> str:
+    p = str(path)
+    if file_inputs is not None and p not in file_inputs:
+        raise ValueError(f"{verb} file must come from a declared 'type: file' input; refusing to read '{p}'")
+    return p
+
+
+def _one(
+    page,
+    verb: str,
+    arg: Any,
+    base_url: str,
+    default_timeout: int,
+    on_navigate,
+    out: dict,
+    check_url=None,
+    file_inputs: set[str] | None = None,
+) -> None:
     timeout_ms = (arg.get("timeout") if isinstance(arg, dict) else None) or default_timeout
     if verb == "goto":
         target = arg["url"] if isinstance(arg, dict) else arg
         url = target if "://" in str(target) else base_url + str(target)
+        if check_url:
+            check_url(url)
         wait = arg.get("wait_response") if isinstance(arg, dict) else None
 
         def go():
@@ -303,7 +326,8 @@ def _one(page, verb: str, arg: Any, base_url: str, default_timeout: int, on_navi
         # rich editors (Teams, Outlook, Slack) keep tables/links from a paste but not from fill
         html = str(arg.get("html") or "")
         if arg.get("file"):
-            with open(arg["file"], encoding="utf-8") as fh:
+            file_path = _check_file(arg["file"], "paste_html", file_inputs)
+            with open(file_path, encoding="utf-8") as fh:
                 html = fh.read()
         if not html.strip():
             raise ValueError("paste_html has nothing to paste (empty html/file)")
@@ -329,7 +353,8 @@ def _one(page, verb: str, arg: Any, base_url: str, default_timeout: int, on_navi
         _visible(page, arg["selector"]).press(arg["key"], timeout=timeout_ms)
     elif verb == "upload":
         if arg.get("file"):  # optional file input left empty: skip
-            page.set_input_files(arg["selector"], arg["file"], timeout=timeout_ms)
+            file_path = _check_file(arg["file"], "upload", file_inputs)
+            page.set_input_files(arg["selector"], file_path, timeout=timeout_ms)
     elif verb == "wait_for":
         if "url" in arg:
             page.wait_for_url(arg["url"], timeout=timeout_ms)

@@ -8,8 +8,8 @@ from .errors import ReplayError, StepFailed
 
 
 def list_recipes(site: str | None = None, query: str | None = None) -> dict:
-    found = recipes.search(site, query)
-    _, errors = recipes.catalog()
+    all_recipes, errors = recipes.catalog()
+    found = recipes.search(site, query, recipes_list=all_recipes)
     result: dict = {
         "recipes": [
             {
